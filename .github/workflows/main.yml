@@ -1,4 +1,4 @@
-name: Build Work Permit Log Signed APK
+name: Build Work Permit Signed APK
 
 on:
   push:
@@ -16,7 +16,7 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Extract App ZIP if Uploaded to Repo Root
+      - name: Extract Latest App ZIP from Repo Root
         run: |
           ZIP_FILE=$(ls -t work_permit_log_android*.zip 2>/dev/null | head -n 1 || true)
           if [ -n "$ZIP_FILE" ]; then
@@ -25,6 +25,15 @@ jobs:
           else
             echo "No root ZIP found; building directly from repo files."
           fi
+
+      - name: Read Version Metadata from package.json
+        id: meta
+        run: |
+          APP_VER=$(node -p "require('./package.json').version || '1.0.1'")
+          APP_CODE=$(node -p "require('./package.json').versionCode || 2")
+          echo "version=$APP_VER" >> $GITHUB_OUTPUT
+          echo "code=$APP_CODE" >> $GITHUB_OUTPUT
+          echo "Building Work Permit v$APP_VER (versionCode=$APP_CODE)"
 
       - name: Setup Node.js 20
         uses: actions/setup-node@v4
@@ -44,31 +53,42 @@ jobs:
           npx cap add android
           npx cap sync android
 
-      - name: Apply Native MainActivity (Print-to-PDF & Save to Folder)
+      - name: Apply Native MainActivity & OTA Install Permission
         run: |
           mkdir -p android/app/src/main/java/com/pioneer/workpermit
           cp android-overrides/MainActivity.java android/app/src/main/java/com/pioneer/workpermit/MainActivity.java
+          python3 - << 'EOF'
+          m = "android/app/src/main/AndroidManifest.xml"
+          s = open(m).read()
+          perm = '    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n'
+          if "REQUEST_INSTALL_PACKAGES" not in s:
+              s = s.replace("<application", perm + "    <application", 1)
+          open(m, "w").write(s)
+          EOF
 
-      - name: Apply Launcher Icon Across All Densities
+      - name: Apply Option 2 Launcher Icon (Clean Density Folders Only)
         run: |
           if [ -f assets/icon.png ]; then
-            for dir in android/app/src/main/res/mipmap-*; do
-              if [ -d "$dir" ]; then
-                cp assets/icon.png "$dir/ic_launcher.png"
-                cp assets/icon.png "$dir/ic_launcher_round.png"
-                cp assets/icon.png "$dir/ic_launcher_foreground.png"
-              fi
+            rm -rf android/app/src/main/res/mipmap-anydpi-v26
+            for dir in mipmap-mdpi mipmap-hdpi mipmap-xhdpi mipmap-xxhdpi mipmap-xxxhdpi; do
+              TARGET="android/app/src/main/res/$dir"
+              mkdir -p "$TARGET"
+              rm -f "$TARGET/ic_launcher.xml" "$TARGET/ic_launcher_round.xml"
+              cp assets/icon.png "$TARGET/ic_launcher.png"
+              cp assets/icon.png "$TARGET/ic_launcher_round.png"
+              cp assets/icon.png "$TARGET/ic_launcher_foreground.png"
             done
           fi
 
       - name: Configure Release Signing & Version
         run: |
           cp assets/release-keystore.jks android/app/release-keystore.jks
-          python3 - << 'EOF'
+          APP_VER="${{ steps.meta.outputs.version }}" APP_CODE="${{ steps.meta.outputs.code }}" python3 - << 'EOF'
+          import os, re
           p = "android/app/build.gradle"
           s = open(p).read()
-          s = s.replace("versionCode 1", "versionCode 1")
-          s = s.replace('versionName "1.0"', 'versionName "1.0.0"')
+          s = re.sub(r'versionCode\s+\d+', f'versionCode {os.environ["APP_CODE"]}', s, count=1)
+          s = re.sub(r'versionName\s+"[^"]+"', f'versionName "{os.environ["APP_VER"]}"', s, count=1)
           signing_block = """
               signingConfigs {
                   release {
@@ -94,20 +114,20 @@ jobs:
       - name: Rename Signed APK
         run: |
           mkdir -p dist
-          cp android/app/build/outputs/apk/release/app-release.apk dist/Work_Permit_Log_v1.0.0.apk
+          cp android/app/build/outputs/apk/release/app-release.apk "dist/Work_Permit_v${{ steps.meta.outputs.version }}.apk"
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Work_Permit_Log_v1.0.0_APK
-          path: dist/Work_Permit_Log_v1.0.0.apk
+          name: Work_Permit_v${{ steps.meta.outputs.version }}_APK
+          path: dist/Work_Permit_v${{ steps.meta.outputs.version }}.apk
 
-      - name: Publish GitHub Release
+      - name: Publish GitHub Release (OTA)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.0
-          name: Work Permit Log v1.0.0
-          body: "Signed release APK for Work Permit Log (Initiator -> Issuer -> Custodian + Admin)."
-          files: dist/Work_Permit_Log_v1.0.0.apk
+          tag_name: v${{ steps.meta.outputs.version }}
+          name: Work Permit v${{ steps.meta.outputs.version }}
+          body: "Signed OTA release APK for Work Permit (Initiator -> Issuer -> Custodian + Admin)."
+          files: dist/Work_Permit_v${{ steps.meta.outputs.version }}.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
