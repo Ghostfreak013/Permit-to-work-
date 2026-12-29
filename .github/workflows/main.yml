@@ -1,4 +1,4 @@
-name: Build Work Permit Signed APK
+name: Build Work Permit Android APK & Windows PC EXE
 
 on:
   push:
@@ -11,6 +11,8 @@ permissions:
 jobs:
   build-android:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
 
     steps:
       - name: Checkout Repository
@@ -29,8 +31,8 @@ jobs:
       - name: Read Version Metadata from package.json
         id: meta
         run: |
-          APP_VER=$(node -p "require('./package.json').version || '1.0.1'")
-          APP_CODE=$(node -p "require('./package.json').versionCode || 2")
+          APP_VER=$(node -p "require('./package.json').version || '1.1.0'")
+          APP_CODE=$(node -p "require('./package.json').versionCode || 7")
           echo "version=$APP_VER" >> $GITHUB_OUTPUT
           echo "code=$APP_CODE" >> $GITHUB_OUTPUT
           echo "Building Work Permit v$APP_VER (versionCode=$APP_CODE)"
@@ -53,7 +55,7 @@ jobs:
           npx cap add android
           npx cap sync android
 
-      - name: Apply Native MainActivity & OTA Install Permission
+      - name: Apply Native MainActivity, OTA Install & Intranet LAN Cleartext Permissions
         run: |
           mkdir -p android/app/src/main/java/com/pioneer/workpermit
           cp android-overrides/MainActivity.java android/app/src/main/java/com/pioneer/workpermit/MainActivity.java
@@ -63,6 +65,8 @@ jobs:
           perm = '    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n'
           if "REQUEST_INSTALL_PACKAGES" not in s:
               s = s.replace("<application", perm + "    <application", 1)
+          if "usesCleartextTraffic" not in s:
+              s = s.replace("<application", '<application android:usesCleartextTraffic="true"', 1)
           open(m, "w").write(s)
           EOF
 
@@ -119,15 +123,84 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Work_Permit_v${{ steps.meta.outputs.version }}_APK
+          name: work-permit-apk
           path: dist/Work_Permit_v${{ steps.meta.outputs.version }}.apk
 
-      - name: Publish GitHub Release (OTA)
+  build-windows-exe:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Extract Latest App ZIP from Repo Root
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem -Filter "work_permit_log_android*.zip" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if ($zip) {
+            Write-Host "Extracting $($zip.Name) ..."
+            Expand-Archive -Path $zip.FullName -DestinationPath "." -Force
+          }
+
+      - name: Read Version from package.json
+        id: meta
+        shell: pwsh
+        run: |
+          $pkg = Get-Content -Raw "package.json" | ConvertFrom-Json
+          $ver = if ($pkg.version) { $pkg.version } else { "1.1.0" }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Building WorkPermit_PC_v$ver.exe"
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install PyInstaller
+        run: pip install pyinstaller
+
+      - name: Build Standalone Windows PC Hub EXE
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          pyinstaller --onefile --noconsole `
+            --name "WorkPermit_PC_v$ver" `
+            --icon "assets/icon.ico" `
+            --add-data "www/index.html;www" `
+            --add-data "assets/icon.ico;assets" `
+            pc-app/work_permit_server.py
+
+      - name: Upload Windows EXE Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: work-permit-pc-exe
+          path: dist/WorkPermit_PC_v${{ steps.meta.outputs.version }}.exe
+
+  publish-release:
+    needs: [ build-android, build-windows-exe ]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download APK Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: work-permit-apk
+          path: release-files
+
+      - name: Download Windows EXE Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: work-permit-pc-exe
+          path: release-files
+
+      - name: Publish GitHub Release (Android APK + Windows PC EXE)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ steps.meta.outputs.version }}
-          name: Work Permit v${{ steps.meta.outputs.version }}
-          body: "Signed OTA release APK for Work Permit (Initiator -> Issuer -> Custodian + Admin)."
-          files: dist/Work_Permit_v${{ steps.meta.outputs.version }}.apk
+          tag_name: v${{ needs.build-android.outputs.version }}
+          name: Work Permit v${{ needs.build-android.outputs.version }} (Android + PC Intranet Hub)
+          body: "Signed Android APK + Standalone Windows PC Hub (.exe) with Multi-Phone Intranet LAN Sync."
+          files: |
+            release-files/*.apk
+            release-files/*.exe
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
