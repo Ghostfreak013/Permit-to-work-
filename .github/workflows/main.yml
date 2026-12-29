@@ -1,4 +1,4 @@
-name: Build Work Permit Android APK & Windows PC EXE
+name: Build Work Permit Android APK & Windows Setup EXE
 
 on:
   push:
@@ -20,7 +20,7 @@ jobs:
 
       - name: Extract Latest App ZIP from Repo Root
         run: |
-          ZIP_FILE=$(ls -t work_permit_log_android*.zip 2>/dev/null | head -n 1 || true)
+          ZIP_FILE=$(ls -1 work_permit_log_android*.zip 2>/dev/null | sort -V | tail -n 1 || true)
           if [ -n "$ZIP_FILE" ]; then
             echo "Extracting $ZIP_FILE ..."
             unzip -o "$ZIP_FILE" -d .
@@ -31,8 +31,8 @@ jobs:
       - name: Read Version Metadata from package.json
         id: meta
         run: |
-          APP_VER=$(node -p "require('./package.json').version || '1.1.0'")
-          APP_CODE=$(node -p "require('./package.json').versionCode || 7")
+          APP_VER=$(node -p "require('./package.json').version || '1.2.0'")
+          APP_CODE=$(node -p "require('./package.json').versionCode || 9")
           echo "version=$APP_VER" >> $GITHUB_OUTPUT
           echo "code=$APP_CODE" >> $GITHUB_OUTPUT
           echo "Building Work Permit v$APP_VER (versionCode=$APP_CODE)"
@@ -136,7 +136,9 @@ jobs:
       - name: Extract Latest App ZIP from Repo Root
         shell: pwsh
         run: |
-          $zip = Get-ChildItem -Filter "work_permit_log_android*.zip" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          $zip = Get-ChildItem -Filter "work_permit_log_android*.zip" | Sort-Object {
+            if ($_.Name -match 'v(\d+)\.(\d+)\.(\d+)') { [version]"$($matches[1]).$($matches[2]).$($matches[3])" } else { [version]"0.0.0" }
+          } -Descending | Select-Object -First 1
           if ($zip) {
             Write-Host "Extracting $($zip.Name) ..."
             Expand-Archive -Path $zip.FullName -DestinationPath "." -Force
@@ -147,9 +149,9 @@ jobs:
         shell: pwsh
         run: |
           $pkg = Get-Content -Raw "package.json" | ConvertFrom-Json
-          $ver = if ($pkg.version) { $pkg.version } else { "1.1.0" }
+          $ver = if ($pkg.version) { $pkg.version } else { "1.2.0" }
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          Write-Host "Building WorkPermit_PC_v$ver.exe"
+          Write-Host "Building WorkPermit_Setup_v$ver.exe"
 
       - name: Setup Python 3.11
         uses: actions/setup-python@v5
@@ -159,22 +161,36 @@ jobs:
       - name: Install PyInstaller
         run: pip install pyinstaller
 
-      - name: Build Standalone Windows PC Hub EXE
+      - name: Build Windows PC Hub App & Installable Setup EXE
         shell: pwsh
         run: |
           $ver = "${{ steps.meta.outputs.version }}"
           pyinstaller --onefile --noconsole `
-            --name "WorkPermit_PC_v$ver" `
+            --name "WorkPermit_PC" `
             --icon "assets/icon.ico" `
             --add-data "www/index.html;www" `
             --add-data "assets/icon.ico;assets" `
             pc-app/work_permit_server.py
 
-      - name: Upload Windows EXE Artifact
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $iscc = "C:\Program Files\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) {
+            Write-Host "Installing Inno Setup 6..."
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DMyAppVersion=$ver" "pc-app\installer.iss"
+          if (-not (Test-Path "dist\WorkPermit_Setup_v$ver.exe")) {
+            throw "Failed to build dist\WorkPermit_Setup_v$ver.exe"
+          }
+
+      - name: Upload Windows Setup Installer Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: work-permit-pc-exe
-          path: dist/WorkPermit_PC_v${{ steps.meta.outputs.version }}.exe
+          name: work-permit-pc-setup
+          path: dist/WorkPermit_Setup_v${{ steps.meta.outputs.version }}.exe
 
   publish-release:
     needs: [ build-android, build-windows-exe ]
@@ -187,18 +203,18 @@ jobs:
           name: work-permit-apk
           path: release-files
 
-      - name: Download Windows EXE Artifact
+      - name: Download Windows Setup Installer Artifact
         uses: actions/download-artifact@v4
         with:
-          name: work-permit-pc-exe
+          name: work-permit-pc-setup
           path: release-files
 
-      - name: Publish GitHub Release (Android APK + Windows PC EXE)
+      - name: Publish GitHub Release (Android APK + Windows Setup EXE)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ needs.build-android.outputs.version }}
-          name: Work Permit v${{ needs.build-android.outputs.version }} (Android + PC Intranet Hub)
-          body: "Signed Android APK + Standalone Windows PC Hub (.exe) with Multi-Phone Intranet LAN Sync."
+          name: Work Permit v${{ needs.build-android.outputs.version }} (Android APK + Windows Setup EXE)
+          body: "Signed Android APK + Installable Windows PC Setup EXE (with Desktop shortcut, Start Menu, Uninstaller, and live Mobile <-> PC Intranet LAN Sync)."
           files: |
             release-files/*.apk
             release-files/*.exe
